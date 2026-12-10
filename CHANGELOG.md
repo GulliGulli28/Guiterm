@@ -9,6 +9,8 @@ This changelog starts 2026-07-21 — for earlier versions, see
 
 ## [Unreleased]
 
+## [4.3.0] - 2026-12-10
+
 ### Added
 
 - **Formulaire d'hôte : « Tester la connexion ».** Se connecte avec ce qui
@@ -81,6 +83,22 @@ This changelog starts 2026-07-21 — for earlier versions, see
   (« limite MaxSessions de sshd atteinte ? ») — `sshd` ne libère la place
   qu'au tour suivant de sa boucle. L'ouverture est réessayée brièvement avant
   de conclure que la connexion est pleine.
+- **GuiVault** : une modification refusée par les droits d'un élément
+  arrêtait toute la synchronisation ; elle est signalée et le reste part.
+- **GuiVault** : changer la clé d'un vault échouait dès qu'il contenait un
+  élément à lecture restreinte.
+
+### Security
+
+- **GuiVault, lecture restreinte** : si un hôte devenait restreint pendant
+  qu'on le modifiait ici, Guiterm pouvait le réécrire sous la clé du vault,
+  que tous ses membres ont. Un élément restreint garde maintenant toujours
+  sa clé propre.
+- **SSH** : un serveur hostile pouvait envoyer des messages pour des canaux
+  jamais ouverts (RUSTSEC-2026-0492, `russh` 0.65). Un canal que Guiterm n'a
+  pas demandé est refusé.
+- **Dépendances** : mises à jour pour les avis publiés depuis la 4.2.0, y
+  compris celles du module RDP.
 
 ## [4.2.0] - 2026-10-20
 
