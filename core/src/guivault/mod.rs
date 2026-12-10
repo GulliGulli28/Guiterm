@@ -15,12 +15,15 @@
 //!   web compris) pour copier/coller dans un terminal — sans passer par la
 //!   synchro.
 //! - [`aws`] : les accès AWS du coffre ↔ `~/.aws/config`.
+//! - [`restricted`] : les éléments qu'un admin réserve à certains membres —
+//!   ouverts et re-scellés sous leur clé propre, jamais celle du vault.
 pub mod account;
 pub mod aws;
 pub mod browse;
 pub mod client;
 pub mod entity;
 pub mod manifest;
+pub mod restricted;
 pub mod sharing;
 pub mod sync;
 pub mod transfer;

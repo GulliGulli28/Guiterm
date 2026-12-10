@@ -169,8 +169,11 @@ async fn web_secrets_are_left_alone_by_sync() {
                 group_id: None,
                 tags: vec![],
                 favorite: Some(true),
+                reprompt: None,
                 notes: None,
                 fields: None,
+                attachments: None,
+                icon: None,
                 extra: Default::default(),
             },
             username: "alice".into(),
@@ -179,6 +182,9 @@ async fn web_secrets_are_left_alone_by_sync() {
             totp: Some("JBSWY3DPEHPK3PXP".into()),
             passkeys: vec![],
             password_history: vec![],
+            auto_type: None,
+            account_id: None,
+            favicon: None,
         },
     };
     let json = login.to_json().unwrap();
@@ -1030,4 +1036,242 @@ async fn vault_manifest_is_maintained_and_checked() {
     assert_eq!(server_manifest(&a1, personal).await.items.len(), 5);
     assert!(a1.sync().await.warnings.is_empty());
     assert!(a2.sync().await.warnings.is_empty());
+}
+
+/// Un hôte qu'un admin réserve à certains membres (`docs/DROITS.md` de
+/// GuiVault) : son lecteur l'ouvre et le modifie sous sa clé propre — jamais
+/// sous celle du vault, que tous ouvrent —, un non-lecteur le perd sans rien
+/// supprimer en face, un droit d'écriture retiré n'arrête pas la synchro, et
+/// la rotation de la clé du vault le laisse tel quel.
+#[tokio::test]
+async fn restricted_hosts_follow_their_readers() {
+    use guivault_crypto as gc;
+    use guivault_protocol as proto;
+    if !server_available().await {
+        return;
+    }
+    let tag = Uuid::new_v4().simple();
+    let alice_email = format!("alice-{tag}@test.local");
+    let mut alice = Device::register(&alice_email, "pw-a").await;
+    let mut bob = Device::register(&format!("bob-{tag}@test.local"), "pw-b").await;
+    let mut carol = Device::register(&format!("carol-{tag}@test.local"), "pw-c").await;
+    for d in [&mut alice, &mut bob, &mut carol] {
+        d.sync().await;
+    }
+    let team = sharing::create_vault(&alice.manager, "Infra").await.unwrap();
+    for d in [&bob, &carol] {
+        let email = d.manager.status().email.unwrap();
+        let lookup = sharing::lookup_user(&alice.manager, &email).await.unwrap().unwrap();
+        alice.manager.pin_fingerprint(&email, &lookup.fingerprint).unwrap();
+        sharing::invite(&alice.manager, team.id, &email, Role::Writer).await.unwrap();
+        let mine = sharing::my_invitations(&d.manager).await.unwrap();
+        sharing::accept_invitation(&d.manager, mine[0].id).await.unwrap();
+    }
+    let host = Host::new("ldap", "ldap.internal", "svc");
+    alice.ws.hosts.push(host.clone());
+    alice.ws.vault_bindings.insert(host.id, team.id);
+    assert_eq!(alice.sync().await.pushed, 1);
+    assert_eq!(bob.sync().await.pulled, 1);
+    assert_eq!(carol.sync().await.pulled, 1);
+
+    // Alice (propriétaire) réserve l'hôte à Bob, comme le fait l'interface
+    // web : re-scellé sous une clé neuve, enveloppée pour Bob et pour elle.
+    let client = alice.manager.client().unwrap();
+    let account = alice.manager.account().unwrap();
+    let vault = alice.manager.vault_infos().into_iter().find(|v| v.id == team.id).unwrap();
+    let (vid, iid) = (team.id.to_string(), host.id.to_string());
+    let current = client.items(team.id, None).await.unwrap().items.into_iter().find(|i| i.id == host.id).unwrap();
+    let plain = gc::open_item(&vault.key, &vid, &iid, "host", &current.ciphertext).unwrap();
+    let item_key = gc::SymmetricKey::random();
+    let ciphertext = gc::seal_item(&item_key, &vid, &iid, "host", &plain).unwrap();
+    // Le manifeste suit, si le vault en a un.
+    let manifest = client.manifest(team.id).await.unwrap().map(|served| {
+        let base = gc::open_manifest(&vault.key, &vid, &served.ciphertext).unwrap();
+        let mut next = base.next(base.counter);
+        next.put(&iid, &ciphertext);
+        proto::ManifestWrite { ciphertext: gc::seal_manifest(&vault.key, &vid, &next).unwrap(), base_revision: base.counter }
+    });
+    let members = client.members(team.id).await.unwrap();
+    let bob_id = bob.manager.status().user_id.unwrap();
+    let keys = members
+        .iter()
+        .filter(|m| m.user_id == bob_id || m.role == Role::Owner)
+        .map(|m| proto::ItemKeyEnvelope {
+            user_id: m.user_id,
+            wrapped_key: gc::wrap_item_key(&account.keypair, &gc::PublicKey::try_from(m.public_key.as_slice()).unwrap(), &vid, &iid, &item_key).unwrap(),
+        })
+        .collect();
+    let req = proto::PutItemReadersRequest {
+        readers: vec![proto::ItemReader { user_id: Some(bob_id), group_id: None }],
+        ciphertext,
+        keys,
+        versions: vec![],
+        base_revision: current.revision,
+        manifest,
+    };
+    let http = reqwest::Client::new();
+    let access = client.tokens().unwrap().access;
+    let r = http
+        .put(format!("{}/api/v1/vaults/{vid}/items/{iid}/readers", server_url()))
+        .bearer_auth(&access)
+        .json(&req)
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+
+    // Carol n'en est plus lectrice : l'hôte part de chez elle, sans tombale
+    // en face — ni maintenant, ni à la synchro suivante.
+    let r = carol.sync().await;
+    assert_eq!(r.removed_locally, 1, "{r:?}");
+    assert!(r.warnings.iter().any(|w| w.contains("réservé")), "{r:?}");
+    assert!(carol.ws.hosts.is_empty());
+    let r = carol.sync().await;
+    assert_eq!((r.pushed, r.deleted_remotely), (0, 0), "{r:?}");
+    let alive = |it: &[proto::Item]| it.iter().any(|i| i.id == host.id && !i.deleted);
+    assert!(alive(&client.items(team.id, None).await.unwrap().items));
+
+    // Bob la lit, la modifie : elle repart sous sa clé propre.
+    bob.sync().await;
+    bob.host_mut(host.id).label = "ldap-bob".into();
+    let r = bob.sync().await;
+    assert_eq!(r.pushed, 1, "{r:?}");
+    let it = client.items(team.id, None).await.unwrap().items.into_iter().find(|i| i.id == host.id).unwrap();
+    assert!(it.restricted);
+    assert!(gc::open_item(&vault.key, &vid, &iid, "host", &it.ciphertext).is_err(), "jamais sous la clé du vault");
+    let plain = gc::open_item(&item_key, &vid, &iid, "host", &it.ciphertext).unwrap();
+    assert!(String::from_utf8(plain).unwrap().contains("ldap-bob"));
+    let r = alice.sync().await;
+    assert_eq!(r.pulled, 1, "{r:?}");
+    assert_eq!(alice.ws.hosts[0].label, "ldap-bob");
+
+    // Encore une fois : la réponse du serveur à une écriture ne dit pas que
+    // l'élément est restreint, et sa propre écriture qui revient n'apprend
+    // rien. La deuxième modification ne doit pas repartir sous la clé du vault.
+    bob.host_mut(host.id).label = "ldap-bob-2".into();
+    assert_eq!(bob.sync().await.pushed, 1);
+    bob.host_mut(host.id).label = "ldap-bob-3".into();
+    let r = bob.sync().await;
+    assert_eq!(r.pushed, 1, "{r:?}");
+    let it = client.items(team.id, None).await.unwrap().items.into_iter().find(|i| i.id == host.id).unwrap();
+    assert!(gc::open_item(&vault.key, &vid, &iid, "host", &it.ciphertext).is_err(), "jamais sous la clé du vault");
+    let plain = gc::open_item(&item_key, &vid, &iid, "host", &it.ciphertext).unwrap();
+    assert!(String::from_utf8(plain).unwrap().contains("ldap-bob-3"));
+
+    // Le panneau GuiVault : lisible par ses lecteurs, absent pour les autres.
+    async fn seen(d: &Device, id: Uuid) -> bool {
+        let mut cache = browse::Cache::default();
+        cache.absorb(browse::fetch(&d.manager, &cache.revisions()).await.unwrap());
+        browse::list(&d.manager, &cache).unwrap().iter().any(|e| e.id == id)
+    }
+    assert!(seen(&bob, host.id).await);
+    assert!(!seen(&carol, host.id).await);
+
+    // Un droit d'écriture retiré à Bob : dit, sans arrêter la synchro.
+    let rules = proto::PutItemRulesRequest { rules: vec![proto::ItemRule { user_id: Some(bob_id), group_id: None, can_write: false }] };
+    let r = http
+        .put(format!("{}/api/v1/vaults/{vid}/items/{iid}/rules", server_url()))
+        .bearer_auth(&access)
+        .json(&rules)
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    bob.host_mut(host.id).label = "ldap-refusé".into();
+    let other = Host::new("autre", "autre.internal", "svc");
+    bob.ws.hosts.push(other.clone());
+    bob.ws.vault_bindings.insert(other.id, team.id);
+    let r = bob.sync().await;
+    assert_eq!(r.pushed, 1, "l'autre hôte part quand même : {r:?}");
+    assert!(r.warnings.iter().any(|w| w.contains("non permise")), "{r:?}");
+
+    // La rotation de la clé du vault laisse l'élément restreint tel quel.
+    sync::rotate_vault_key(&alice.manager, team.id).await.unwrap();
+    let it = client.items(team.id, None).await.unwrap().items.into_iter().find(|i| i.id == host.id).unwrap();
+    assert!(gc::open_item(&item_key, &vid, &iid, "host", &it.ciphertext).is_ok());
+    let r = bob.sync().await;
+    assert!(r.warnings.iter().all(|w| !w.contains("illisible")), "{r:?}");
+}
+
+/// Un hôte déjà synchronisé par une version qui ignorait `accountId` : la
+/// mise à jour relit le lien, qui ne se voyait pas, sans conflit.
+#[tokio::test]
+async fn an_upgrade_learns_the_account_link() {
+    use guivault_crypto as gc;
+    if !server_available().await {
+        return;
+    }
+    let mut alice = Device::register(&format!("alice-{}@test.local", Uuid::new_v4().simple()), "pw-a").await;
+    let host = Host::new("db", "db.internal", "app");
+    let touched = Host::new("web", "web.internal", "app");
+    alice.ws.hosts.extend([host.clone(), touched.clone()]);
+    assert_eq!(alice.sync().await.pushed, 2);
+    let client = alice.manager.client().unwrap();
+    let vault = alice.manager.vault_infos().into_iter().next().unwrap();
+    let (vid, iid) = (vault.id.to_string(), host.id.to_string());
+    let current = client.items(vault.id, None).await.unwrap().items.into_iter().find(|i| i.id == host.id).unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&gc::open_item(&vault.key, &vid, &iid, "host", &current.ciphertext).unwrap()).unwrap();
+    let account = Uuid::new_v4();
+    json["host"]["accountId"] = serde_json::json!(account);
+    let ciphertext = gc::seal_item(&vault.key, &vid, &iid, "host", json.to_string().as_bytes()).unwrap();
+    let req = guivault_protocol::PutItemRequest { item_type: "host".into(), ciphertext, base_revision: Some(current.revision), manifest: None };
+    client.put_item(vault.id, host.id, &req).await.unwrap();
+    alice.sync().await;
+
+    // L'ancienne version : synchronisée à cette révision, mais le lien perdu
+    // (l'empreinte retenue est celle d'un hôte sans compte).
+    alice.host_mut(host.id).account_id = None;
+    let seen = alice.ws.hosts.iter().find(|h| h.id == host.id).unwrap().clone();
+    let plain = termius_core::guivault::entity::collect(&alice.ws, vault.id).unwrap().into_iter().find(|e| e.id == seen.id).unwrap();
+    alice
+        .manager
+        .update_state(|s| {
+            s.sync.format = 4;
+            s.sync.items.get_mut(&host.id).unwrap().hash = plain.hash.clone();
+        })
+        .unwrap();
+    // L'autre hôte a été modifié ici avant la mise à jour : pas un conflit.
+    alice.host_mut(touched.id).label = "web-2".into();
+    let r = alice.sync().await;
+    assert_eq!((r.pulled, r.pushed), (1, 1), "{r:?}");
+    assert!(r.conflicts.is_empty(), "{r:?}");
+    assert_eq!(alice.ws.hosts.iter().find(|h| h.id == host.id).unwrap().account_id, Some(account));
+}
+
+/// Un hôte que l'interface web de GuiVault lie à un compte enregistré
+/// (`accountId`) : Guiterm le reçoit et le garde quand il le réécrit.
+#[tokio::test]
+async fn a_host_keeps_its_account_link() {
+    use guivault_crypto as gc;
+    if !server_available().await {
+        return;
+    }
+    let mut alice = Device::register(&format!("alice-{}@test.local", Uuid::new_v4().simple()), "pw-a").await;
+    let host = Host::new("db", "db.internal", "app");
+    alice.ws.hosts.push(host.clone());
+    assert_eq!(alice.sync().await.pushed, 1);
+
+    // L'interface web le lie à un compte : `accountId` dans le JSON de l'hôte.
+    let client = alice.manager.client().unwrap();
+    let vault = alice.manager.vault_infos().into_iter().next().unwrap();
+    let (vid, iid) = (vault.id.to_string(), host.id.to_string());
+    let current = client.items(vault.id, None).await.unwrap().items.into_iter().find(|i| i.id == host.id).unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&gc::open_item(&vault.key, &vid, &iid, "host", &current.ciphertext).unwrap()).unwrap();
+    let account = Uuid::new_v4();
+    json["host"]["accountId"] = serde_json::json!(account);
+    let ciphertext = gc::seal_item(&vault.key, &vid, &iid, "host", json.to_string().as_bytes()).unwrap();
+    client
+        .put_item(vault.id, host.id, &guivault_protocol::PutItemRequest { item_type: "host".into(), ciphertext, base_revision: Some(current.revision), manifest: None })
+        .await
+        .unwrap();
+    let r = alice.sync().await;
+    assert_eq!(r.pulled, 1, "{r:?}");
+    assert_eq!(alice.ws.hosts[0].account_id, Some(account));
+
+    alice.host_mut(host.id).label = "db-primary".into();
+    assert_eq!(alice.sync().await.pushed, 1);
+    let current = client.items(vault.id, None).await.unwrap().items.into_iter().find(|i| i.id == host.id).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&gc::open_item(&vault.key, &vid, &iid, "host", &current.ciphertext).unwrap()).unwrap();
+    assert_eq!(json["host"]["label"], "db-primary");
+    assert_eq!(json["host"]["accountId"], serde_json::json!(account));
 }

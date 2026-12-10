@@ -46,6 +46,7 @@ export const KIND_ICONS: Record<GuiVaultEntityKind, (p: { size?: number }) => Re
   runbook: IconRunbook,
   aws: IconCloud,
   "api-key": IconKeychain,
+  account: IconUser,
 };
 
 const BUCKET_ICONS: Record<string, (p: { size?: number }) => ReactNode> = {

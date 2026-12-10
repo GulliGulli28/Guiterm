@@ -298,6 +298,12 @@ pub struct Host {
     /// instance already in a user's workspace).
     #[serde(default)]
     pub source: Option<HostSource>,
+    /// The GuiVault saved account (an `account` item of the same vault) whose
+    /// username and password this host carries a copy of — GuiVault's web
+    /// UI rewrites the copy whenever the account changes. Absent from the
+    /// JSON when unset, so hosts without one keep the same fingerprint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<Uuid>,
 }
 
 /// Which importer owns a host, and under what identity there.
@@ -379,6 +385,7 @@ impl Host {
             source: None,
             last_facts: None,
             last_facts_at_ms: None,
+            account_id: None,
         }
     }
 }

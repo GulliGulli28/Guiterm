@@ -286,6 +286,8 @@ mod tests {
             revision,
             ciphertext: gc::seal_item(&v.key, &v.id.to_string(), &id.to_string(), "host", body.as_bytes()).unwrap(),
             deleted: false,
+            restricted: false,
+            item_key: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         }

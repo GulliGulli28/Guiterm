@@ -149,6 +149,10 @@ export interface Host {
    * is exactly what an inventory edits when a machine moves). Absent for a
    * host made by hand, and for EC2 imports, which match on their address. */
   source?: HostSource | null;
+  /** Le compte enregistré de GuiVault (item `account`, même vault) dont
+   * `username` et le mot de passe sont la copie — l'interface web de
+   * GuiVault la réécrit quand le compte change. */
+  accountId?: string | null;
 }
 
 /** Provenance of an imported host. Not a union: an unknown `kind` read from a
@@ -640,7 +644,7 @@ export interface GuiVaultStatus {
  * accès AWS, clés d'API) : Guiterm ne les synchronise pas, il ne les voit
  * qu'en consultation (`guivaultBrowse`) — un accès AWS s'écrit aussi dans
  * `~/.aws/config` (`guivaultAwsApply`). */
-export type GuiVaultEntityKind = "host" | "group" | "snippet" | "runbook" | "key" | "sql-connection" | "icon" | "login" | "note" | "card" | "identity" | "aws" | "api-key";
+export type GuiVaultEntityKind = "host" | "group" | "snippet" | "runbook" | "key" | "sql-connection" | "icon" | "login" | "note" | "card" | "identity" | "aws" | "api-key" | "account";
 
 /** `guivaultAwsSaveSession` : l'item écrit (ou mis à jour) dans le coffre. */
 export interface GuiVaultAwsSaved {

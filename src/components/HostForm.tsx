@@ -2,8 +2,8 @@ import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { api, type SaveHostInput } from "../lib/api";
-import { IconClose, IconEye, IconEyeOff, IconFolder, IconHosts, IconKeychain, IconLock, IconUnlock, IconPlus, IconCopy, IconPlay, IconTunnels, IconTerminal, IconCheck, IconWarning } from "./ui-icons";
-import type { AuthMethod, ConnectionTest, EnvVar, GroupId, GuiVaultVault, Host, HostId, HostKind, KeyId, PersistentShellMode, ProxyProbe, SnippetId, VaultId, Workspace } from "../lib/types";
+import { IconClose, IconEye, IconEyeOff, IconFolder, IconHosts, IconKeychain, IconLock, IconUnlock, IconPlus, IconCopy, IconPlay, IconTunnels, IconTerminal, IconCheck, IconUser, IconWarning } from "./ui-icons";
+import type { AuthMethod, ConnectionTest, EnvVar, GroupId, GuiVaultBrowseEntry, GuiVaultVault, Host, HostId, HostKind, KeyId, PersistentShellMode, ProxyProbe, SnippetId, VaultId, Workspace } from "../lib/types";
 import { HostIcon } from "./icons";
 import { IconPicker } from "./IconPicker";
 import { GroupTreePicker } from "./GroupTreePicker";
@@ -259,6 +259,38 @@ export function HostForm({ workspace, host, defaultGroupId, vaults = [], vaultId
   const currentVault = readOnlyVault(vaults, initialVaultId);
   const vaultReadOnly = currentVault !== null;
   const vaultField = sharedVaults.length > 0 || vaultId !== "" ? { vaultId: vaultId || null } : {};
+  // Un compte GuiVault (item `account`) du vault de l'hôte : l'utilisateur
+  // et le mot de passe en sont la copie, réécrite par l'interface web de
+  // GuiVault quand le compte change. `null` sans compte connecté.
+  const [accountId, setAccountId] = useState<string | null>(host?.accountId ?? null);
+  const [accounts, setAccounts] = useState<GuiVaultBrowseEntry[] | null>(null);
+  useEffect(() => {
+    if (vaults.length === 0) return;
+    let live = true;
+    api.guivaultBrowse()
+      .then((entries) => { if (live) setAccounts(entries.filter((e) => e.kind === "account")); })
+      .catch(() => { if (live) setAccounts(null); });
+    return () => { live = false; };
+  }, [vaults.length]);
+  const hostVault = vaultId || vaults.find((v) => v.kind === "personal")?.id || null;
+  const vaultAccounts = (accounts ?? []).filter((a) => a.vaultId === hostVault);
+  const linkedAccount = accountId ? (accounts ?? []).find((a) => a.id === accountId) ?? null : null;
+  // Un compte ne se lie qu'au sien : l'hôte qui change de vault le quitte.
+  useEffect(() => {
+    if (linkedAccount && linkedAccount.vaultId !== hostVault) setAccountId(null);
+  }, [linkedAccount, hostVault]);
+  const linkAccount = (a: GuiVaultBrowseEntry) => {
+    const read = (key: string) => a.fields.some((f) => f.key === key) ? api.guivaultBrowseField(a.vaultId, a.id, key) : Promise.resolve("");
+    Promise.all([read("username"), read("password")])
+      .then(([user, pass]) => {
+        setUsername(user);
+        setPassword(pass);
+        if (kind === "ssh" && authKind === "agent") setAuthKind("password");
+        setAccountId(a.id);
+        setError(null);
+      })
+      .catch((e) => setError(String(e)));
+  };
   const [tags, setTags] = useState<string[]>(host?.tags ?? []);
   const [tagInput, setTagInput] = useState("");
   const [startupSnippets, setStartupSnippets] = useState<SnippetId[]>(host?.startupSnippets ?? []);
@@ -394,7 +426,7 @@ export function HostForm({ workspace, host, defaultGroupId, vaults = [], vaultId
         port: 0, username: "", auth: "agent", dockerViaHostId: dockerViaHostId || null,
         jumpVia: [], proxyCommand: null,
         startupSnippets, envVars: envVars.filter((v) => v.key.trim()), secret: null,
-        keepaliveIntervalSecs: null, agentForward: false, persistentShell: "off",
+        keepaliveIntervalSecs: null, agentForward: false, persistentShell: "off", accountId: null,
       } };
     }
 
@@ -405,7 +437,7 @@ export function HostForm({ workspace, host, defaultGroupId, vaults = [], vaultId
         port: 0, username: username.trim(), auth: "agent", dockerViaHostId: null,
         jumpVia: [], proxyCommand: null,
         startupSnippets, envVars: envVars.filter((v) => v.key.trim()), secret: null,
-        keepaliveIntervalSecs: null, agentForward: false, persistentShell: "off",
+        keepaliveIntervalSecs: null, agentForward: false, persistentShell: "off", accountId: null,
       } };
     }
 
@@ -451,6 +483,7 @@ export function HostForm({ workspace, host, defaultGroupId, vaults = [], vaultId
       keepaliveIntervalSecs: sshOnlyExtras && Number.isInteger(keepaliveNum) && keepaliveNum > 0 ? keepaliveNum : null,
       agentForward: sshOnlyExtras && authKind === "agent" && agentForward,
       persistentShell: sshOnlyExtras ? persistentShell : "off",
+      accountId,
     } };
   };
 
@@ -648,7 +681,43 @@ export function HostForm({ workspace, host, defaultGroupId, vaults = [], vaultId
       )}
       {showUsername && (
         <Field label={usernameLabel}>
-          <input value={username} onChange={(e) => setUsername(e.target.value)} className={`input ${kind === "k8sExec" ? "" : "input-mono"}`} />
+          {(kind === "ssh" || kind === "rdp") && (accountId || vaultAccounts.length > 0) ? (
+            <div className="flex gap-1.5">
+              <input value={username} onChange={(e) => setUsername(e.target.value)} readOnly={!!accountId} className="input input-mono min-w-0 flex-1" />
+              {accountId ? (
+                <button
+                  type="button"
+                  onClick={() => setAccountId(null)}
+                  title="Détacher du compte : l'utilisateur et le mot de passe restent, modifiables ici"
+                  className="btn btn-secondary btn-sm max-w-[45%] shrink-0 gap-1.5"
+                  data-testid="host-account"
+                >
+                  <IconUser size={12} />
+                  <span className="truncate">{linkedAccount?.name ?? (accounts === null ? "Compte GuiVault" : "Compte introuvable")}</span>
+                  <IconClose size={11} />
+                </button>
+              ) : (
+                <select
+                  value=""
+                  onChange={(e) => { const a = vaultAccounts.find((x) => x.id === e.target.value); if (a) linkAccount(a); }}
+                  aria-label="Reprendre un compte du coffre"
+                  title="L'utilisateur et le mot de passe viennent du compte, et le suivent quand il change"
+                  className="input max-w-[40%] shrink-0"
+                  data-testid="host-account"
+                >
+                  <option value="">Compte…</option>
+                  {vaultAccounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                </select>
+              )}
+            </div>
+          ) : (
+            <input value={username} onChange={(e) => setUsername(e.target.value)} className={`input ${kind === "k8sExec" ? "" : "input-mono"}`} />
+          )}
+          {accountId && (
+            <p className="help-text mt-1">
+              {linkedAccount || accounts === null ? "Utilisateur et mot de passe repris de ce compte GuiVault." : "Ce compte n'est plus dans le vault de l'hôte : détachez-le pour modifier l'utilisateur."}
+            </p>
+          )}
         </Field>
       )}
     </div>
@@ -781,6 +850,7 @@ export function HostForm({ workspace, host, defaultGroupId, vaults = [], vaultId
               <input
                 value={value}
                 onChange={(e) => setValue(e.target.value)}
+                readOnly={isPassword && !!accountId}
                 type={revealSecret ? "text" : "password"}
                 autoComplete="off"
                 data-testid="host-secret"

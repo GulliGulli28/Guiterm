@@ -63,6 +63,8 @@ export interface SaveHostInput {
   keepaliveIntervalSecs: number | null;
   agentForward: boolean;
   persistentShell: PersistentShellMode;
+  /** Le compte GuiVault dont l'utilisateur et le mot de passe viennent. */
+  accountId: string | null;
 }
 
 export const api = {

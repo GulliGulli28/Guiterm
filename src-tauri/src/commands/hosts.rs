@@ -49,6 +49,10 @@ pub struct SaveHostInput {
     pub agent_forward: bool,
     #[serde(default)]
     pub persistent_shell: PersistentShellMode,
+    /// Le compte GuiVault (item `account`, même vault) dont l'utilisateur et
+    /// le mot de passe sont la copie ; `None` : pas de compte.
+    #[serde(default)]
+    pub account_id: Option<uuid::Uuid>,
 }
 
 /// Ce que le formulaire décrit, posé sur `host` — les champs qu'il ne montre
@@ -71,6 +75,7 @@ fn apply_input(host: &mut Host, input: SaveHostInput) {
     host.keepalive_interval_secs = input.keepalive_interval_secs;
     host.agent_forward = input.agent_forward;
     host.persistent_shell = input.persistent_shell;
+    host.account_id = input.account_id;
 }
 
 /// « Tester la connexion » du formulaire : l'hôte tel qu'il est saisi, même

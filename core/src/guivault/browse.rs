@@ -23,7 +23,6 @@
 use super::account::Manager;
 use super::entity::Payload;
 use crate::model::{EngineConfig, HostKind, VaultId};
-use guivault_crypto as gc;
 use guivault_items::{FieldType, SecretItem};
 use guivault_protocol::{self as proto, VaultKind};
 use serde::Serialize;
@@ -314,6 +313,15 @@ fn open_secret(item: SecretItem) -> Opened {
             o.secret_base(&aws.base);
             o
         }
+        SecretItem::Account { account: a } => {
+            // Un compte enregistré : ce que des identifiants et des hôtes
+            // reprennent (`accountId`).
+            let mut o = Opened::new(&a.base.name, a.base.group_id, &a.base.tags);
+            o.searchable(&a.username);
+            o.text("username", "Utilisateur", &a.username).secret("password", "Mot de passe", &a.password);
+            o.secret_base(&a.base);
+            o
+        }
         SecretItem::ApiKey { api_key: k } => {
             let mut o = Opened::new(&k.base.name, k.base.group_id, &k.base.tags);
             o.searchable(&k.service);
@@ -413,8 +421,7 @@ fn open_entity(payload: Payload) -> Option<Opened> {
 
 fn decrypt(manager: &Manager, item: &proto::Item) -> anyhow::Result<Vec<u8>> {
     let vault = manager.vault_info(item.vault_id)?;
-    gc::open_item(&vault.key, &item.vault_id.to_string(), &item.id.to_string(), &item.item_type, &item.ciphertext)
-        .map_err(|e| anyhow::anyhow!("item illisible : {e}"))
+    super::restricted::open(&*manager.account()?, &vault, item)
 }
 
 /// Tout ce que le compte contient, vault personnel en tête puis les

@@ -30,6 +30,14 @@ This changelog starts 2026-07-21 — for earlier versions, see
 - **Clés et empreintes : le détail d'une clé** (type, empreinte, clé
   publique, hôtes qui l'utilisent, installation sur un hôte) et l'empreinte
   SHA-256 de chaque hôte connu, telle que `ssh-keygen -lf` l'affiche.
+- **Formulaire d'hôte : un compte GuiVault** du vault de l'hôte se choisit à
+  côté de l'utilisateur. L'utilisateur et le mot de passe en sont repris, et
+  le suivent quand le compte change dans GuiVault ; « × » le détache.
+- **GuiVault : éléments à lecture restreinte.** Un hôte (ou un autre
+  élément) qu'un admin du vault réserve à certains membres s'ouvre et se
+  modifie avec sa clé propre ; pour qui n'en est pas lecteur, il disparaît
+  d'ici sans être supprimé du vault. Le panneau GuiVault montre aussi les
+  comptes enregistrés.
 
 ### Changed
 
@@ -61,6 +69,13 @@ This changelog starts 2026-07-21 — for earlier versions, see
 - **Formulaire d'hôte** : un clic dans le vide d'une liste (bastions,
   snippets, variables) déclenchait son premier bouton (« Monter »).
 
+- **GuiVault** : une modification refusée pour un élément précis (droit
+  d'écriture retiré par un admin du vault) arrêtait toute la
+  synchronisation ; elle est maintenant signalée, comme dans un vault en
+  lecture seule, et le reste part. Un hôte lié à un compte par l'interface
+  web perdait ce lien quand Guiterm le réécrivait. Renouveler la clé d'un
+  vault qui a des éléments restreints échouait, et effaçait le nom de ses
+  groupes.
 - **SSH, serveurs à `MaxSessions` bas** : ouvrir un canal (terminal, SFTP,
   commande) juste après en avoir refermé un pouvait être refusé à tort
   (« limite MaxSessions de sshd atteinte ? ») — `sshd` ne libère la place

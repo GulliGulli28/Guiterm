@@ -22,6 +22,7 @@ use super::account::{ItemState, Manager, VaultRollback};
 use super::client::{Client, ClientError};
 use super::entity::{self, LocalEntity, Payload};
 use super::manifest::{self, VaultIntegrity};
+use super::restricted;
 use crate::model::{VaultId, Workspace};
 use guivault_crypto as gc;
 use guivault_protocol::{self as proto, Item, VaultKind};
@@ -69,26 +70,56 @@ fn label_of(json: &str) -> String {
         .unwrap_or_else(|_| "entité".to_string())
 }
 
-/// Sur un 409 `revision_mismatch` : `Some(item courant)`, ou `Some(None)`
-/// quand le serveur n'a pas du tout l'item (base restaurée d'avant sa
-/// création) — on le recrée.
-fn conflict_current(e: &ClientError) -> Option<Option<Item>> {
-    match e {
-        ClientError::Api { code, body, .. } if code == "revision_mismatch" => Some(serde_json::from_value(body["current"].clone()).ok()),
-        _ => None,
+/// La clé sous laquelle écrire un élément, et la révision sur laquelle se
+/// poser — lues **ensemble** sur le serveur : restreindre un élément (ou
+/// lever la restriction) fait monter sa révision, donc une clé périmée est
+/// refusée plutôt qu'écrite.
+struct Target {
+    key: gc::SymmetricKey,
+    /// `None` : le serveur n'a pas l'élément, il est (re)créé.
+    base: Option<i64>,
+    restricted: bool,
+}
+
+/// Où écrire `id` d'après le serveur. `None` : élément restreint dont on n'est
+/// pas lecteur. Ni le `409` ni la réponse d'une écriture ne disent qu'un
+/// élément est restreint : il faut le relire.
+async fn target(client: &Client, account: &gc::UnlockedAccount, vault: &super::account::VaultInfo, id: Uuid) -> Result<Option<Target>, ClientError> {
+    match client.item(vault.id, id).await {
+        Ok(current) => Ok(restricted::key_of(account, vault, &current).map(|key| Target {
+            key,
+            base: Some(current.revision),
+            restricted: current.restricted,
+        })),
+        Err(e) if e.code() == Some("not_found") => Ok(Some(Target {
+            key: vault.key.clone(),
+            base: None,
+            restricted: false,
+        })),
+        Err(e) => Err(e),
     }
+}
+
+/// Une écriture refusée pour l'élément lui-même (`docs/DROITS.md` de
+/// GuiVault : un admin a retiré le droit de le modifier, ou il est réservé à
+/// d'autres lecteurs), ou pour le rôle. Comme un vault en lecture seule :
+/// dit, sans arrêter la synchronisation.
+fn refused(e: &ClientError) -> bool {
+    matches!(e.code(), Some("item_forbidden") | Some("forbidden"))
 }
 
 /// À incrémenter quand les règles de fusion changent de façon à ce qu'un
 /// état déjà « à jour » doive être relu (2 : résolution d'une entité
 /// présente dans deux vaults ; 3 : les runbooks, jusque-là ignorés — ceux
 /// déjà écrits par l'interface web doivent être relus ; 4 : l'état complet de
-/// chaque vault, que le manifeste vérifie, reconstitué d'une lecture entière).
-pub const SYNC_FORMAT: u32 = 4;
+/// chaque vault, que le manifeste vérifie, reconstitué d'une lecture entière ;
+/// 5 : `accountId` des hôtes, jusque-là perdu à la lecture — ceux écrits par
+/// l'interface web doivent être relus pour le garder).
+pub const SYNC_FORMAT: u32 = 5;
 
 pub async fn run(manager: &Manager, snapshot: &Workspace) -> anyhow::Result<(Vec<Change>, Report)> {
     let client = manager.client()?;
-    let _account = manager.account()?;
+    let account = manager.account()?;
     let mut report = Report::default();
 
     let remote = client.sync().await.map_err(super::account::user_error)?;
@@ -103,7 +134,8 @@ pub async fn run(manager: &Manager, snapshot: &Workspace) -> anyhow::Result<(Vec
         .clone();
 
     let mut state = manager.with_state(|s| s.sync.clone())?;
-    if state.format < SYNC_FORMAT {
+    let upgrading = state.format < SYNC_FORMAT;
+    if upgrading {
         state.vault_revisions.clear();
         state.format = SYNC_FORMAT;
     }
@@ -256,9 +288,16 @@ pub async fn run(manager: &Manager, snapshot: &Workspace) -> anyhow::Result<(Vec
             // Rien à en apprendre ; ce que ce poste en a fait depuis —
             // modifié, supprimé, déplacé — est l'affaire des phases
             // suivantes. Sans ça, une entité modifiée puis supprimée d'une
-            // synchro à l'autre revenait.
+            // synchro à l'autre revenait. Sauf à un changement de format : la
+            // relecture sert justement à y reprendre ce que l'ancienne version
+            // ne lisait pas, tant que rien n'a bougé ici.
             if !item.deleted && st.is_some_and(|s| s.vault_id == v.id && s.revision == item.revision) {
-                continue;
+                if let Some(s) = state.items.get_mut(&item.id) {
+                    s.restricted = item.restricted;
+                }
+                if !(upgrading && local.is_some() && !local_modified) {
+                    continue;
+                }
             }
 
             if resuming && let Some(s) = st {
@@ -268,7 +307,7 @@ pub async fn run(manager: &Manager, snapshot: &Workspace) -> anyhow::Result<(Vec
                     if v.role.can_write_items() {
                         match manifest::delete_item(&client, v, state.integrity.entry(v.id).or_default(), item.id, true).await {
                             Ok(()) => report.deleted_remotely += 1,
-                            Err(e) if e.code() == Some("not_found") => {}
+                            Err(e) if e.code() == Some("not_found") || refused(&e) => {}
                             Err(e) => return Err(super::account::user_error(e)),
                         }
                     }
@@ -309,7 +348,29 @@ pub async fn run(manager: &Manager, snapshot: &Workspace) -> anyhow::Result<(Vec
                 continue;
             }
 
-            let plain = match gc::open_item(&v.key, &v.id.to_string(), &item.id.to_string(), &item.item_type, &item.ciphertext) {
+            // Un élément à lecture restreinte dont on n'est pas lecteur
+            // (`restricted`) : il n'est pas à nous. Une copie d'ici (lue
+            // avant la restriction) part, sans rien supprimer en face — il
+            // sort de l'état de synchro pour que rien ne le prenne pour une
+            // suppression locale.
+            let Some(key) = restricted::key_of(&account, v, &item) else {
+                if let Some(l) = local.filter(|l| l.vault_id == v.id) {
+                    changes.push(Change::Remove {
+                        item_type: item.item_type.clone(),
+                        id: item.id,
+                    });
+                    report.removed_locally += 1;
+                    report.warnings.push(format!(
+                        "{} retiré : réservé à d'autres membres du vault « {} »",
+                        label_of(&l.json),
+                        v.name
+                    ));
+                    locals.remove(&item.id);
+                }
+                state.items.remove(&item.id);
+                continue;
+            };
+            let plain = match gc::open_item(&key, &v.id.to_string(), &item.id.to_string(), &item.item_type, &item.ciphertext) {
                 Ok(p) => p,
                 Err(e) => {
                     report.warnings.push(format!("item {} du vault « {} » illisible : {e}", item.id, v.name));
@@ -346,7 +407,7 @@ pub async fn run(manager: &Manager, snapshot: &Workspace) -> anyhow::Result<(Vec
                 if v.kind == VaultKind::Personal && w_shared {
                     match manifest::delete_item(&client, v, state.integrity.entry(v.id).or_default(), item.id, true).await {
                         Ok(()) => report.deleted_remotely += 1,
-                        Err(e) if e.code() == Some("not_found") => {}
+                        Err(e) if e.code() == Some("not_found") || refused(&e) => {}
                         Err(e) => return Err(super::account::user_error(e)),
                     }
                     continue;
@@ -354,7 +415,7 @@ pub async fn run(manager: &Manager, snapshot: &Workspace) -> anyhow::Result<(Vec
                 if l.vault_id == personal.id {
                     match manifest::delete_item(&client, &personal, state.integrity.entry(personal.id).or_default(), item.id, true).await {
                         Ok(()) => report.deleted_remotely += 1,
-                        Err(e) if e.code() == Some("not_found") => {}
+                        Err(e) if e.code() == Some("not_found") || refused(&e) => {}
                         Err(e) => return Err(super::account::user_error(e)),
                     }
                 }
@@ -381,6 +442,7 @@ pub async fn run(manager: &Manager, snapshot: &Workspace) -> anyhow::Result<(Vec
                         item_type: item.item_type,
                         hash,
                         revision: item.revision,
+                        restricted: item.restricted,
                     },
                 );
                 continue;
@@ -394,6 +456,7 @@ pub async fn run(manager: &Manager, snapshot: &Workspace) -> anyhow::Result<(Vec
                 // une version plus ancienne, la nôtre y retourne.
                 let resent = s.hash.is_empty();
                 s.revision = item.revision;
+                s.restricted = item.restricted;
                 state.items.insert(item.id, s);
                 if !resent {
                     report.conflicts.push(format!(
@@ -425,6 +488,7 @@ pub async fn run(manager: &Manager, snapshot: &Workspace) -> anyhow::Result<(Vec
                     item_type: item.item_type,
                     hash,
                     revision: item.revision,
+                    restricted: item.restricted,
                 },
             );
             report.pulled += 1;
@@ -464,33 +528,80 @@ pub async fn run(manager: &Manager, snapshot: &Workspace) -> anyhow::Result<(Vec
             if let Some(old_vault) = vaults.get(&old.vault_id) {
                 match manifest::delete_item(&client, old_vault, state.integrity.entry(old.vault_id).or_default(), id, true).await {
                     Ok(()) => {}
-                    Err(e) if matches!(e.code(), Some("not_found") | Some("forbidden")) => {}
+                    Err(e) if e.code() == Some("not_found") || refused(&e) => {}
                     Err(e) => return Err(super::account::user_error(e)),
                 }
             }
         }
-        let base = if moved { None } else { st.as_ref().map(|s| s.revision) };
-        let item = match put(&client, vault, state.integrity.entry(vault.id).or_default(), local, base).await {
-            Ok(item) => item,
-            Err(e) => match conflict_current(&e) {
-                Some(current) => {
-                    // Quelqu'un a écrit entre-temps : le local gagne. En
-                    // reprise après un retour en arrière (empreinte vidée),
-                    // c'est le serveur qui a perdu l'item : il est recréé.
-                    let base = current.filter(|c| !c.deleted).map(|c| c.revision);
-                    if st.as_ref().is_none_or(|s| !s.hash.is_empty()) {
-                        report.conflicts.push(format!("{} modifié des deux côtés : votre version conservée", label_of(&local.json)));
-                    }
-                    match put(&client, vault, state.integrity.entry(vault.id).or_default(), local, base).await {
-                        Ok(item) => item,
-                        Err(e) => {
-                            report.warnings.push(format!("{} non envoyé : {e}", label_of(&local.json)));
-                            continue;
-                        }
-                    }
+        // Un élément restreint garde sa clé propre (un déplacement, lui,
+        // arrive dans l'autre vault sans restriction, comme depuis le web).
+        let was_restricted = !moved && st.as_ref().is_some_and(|s| s.restricted);
+        let refuse_restricted = || {
+            format!(
+                "{} : réservé à certains membres du vault « {} », modification non envoyée",
+                label_of(&local.json),
+                vault.name
+            )
+        };
+        let mut to = Target {
+            key: vault.key.clone(),
+            base: if moved { None } else { st.as_ref().map(|s| s.revision) },
+            restricted: false,
+        };
+        if was_restricted {
+            match target(&client, &account, vault, id).await {
+                // Plus là : le recréer le remettrait sous la clé du vault.
+                Ok(Some(t)) if t.base.is_some() => {
+                    // Sur la révision connue, pas celle du serveur : si elle a
+                    // bougé depuis, c'est un conflit, et il se dit.
+                    to = Target { base: to.base, ..t };
                 }
-                None => return Err(super::account::user_error(e)),
-            },
+                Ok(_) => {
+                    report.warnings.push(refuse_restricted());
+                    continue;
+                }
+                Err(e) => return Err(super::account::user_error(e)),
+            }
+        }
+        let mut sent = put(&client, vault, &to, state.integrity.entry(vault.id).or_default(), local).await;
+        if sent.as_ref().is_err_and(|e| e.code() == Some("revision_mismatch")) {
+            // Quelqu'un a écrit entre-temps : le local gagne. En reprise après
+            // un retour en arrière (empreinte vidée), c'est le serveur qui a
+            // perdu l'item : il est recréé. La clé se relit avec la révision :
+            // l'élément a pu être restreint depuis.
+            match target(&client, &account, vault, id).await {
+                Ok(Some(t)) if t.base.is_some() || !was_restricted => to = t,
+                Ok(_) => {
+                    report.warnings.push(refuse_restricted());
+                    continue;
+                }
+                Err(e) => {
+                    report.warnings.push(format!("{} non envoyé : {e}", label_of(&local.json)));
+                    continue;
+                }
+            }
+            if st.as_ref().is_none_or(|s| !s.hash.is_empty()) {
+                report.conflicts.push(format!("{} modifié des deux côtés : votre version conservée", label_of(&local.json)));
+            }
+            sent = match put(&client, vault, &to, state.integrity.entry(vault.id).or_default(), local).await {
+                Err(e) if !refused(&e) => {
+                    report.warnings.push(format!("{} non envoyé : {e}", label_of(&local.json)));
+                    continue;
+                }
+                r => r,
+            };
+        }
+        let item = match sent {
+            Ok(item) => item,
+            Err(e) if refused(&e) => {
+                report.warnings.push(format!(
+                    "{} : modification non permise dans « {} », non envoyée",
+                    label_of(&local.json),
+                    vault.name
+                ));
+                continue;
+            }
+            Err(e) => return Err(super::account::user_error(e)),
         };
         state.items.insert(
             id,
@@ -499,6 +610,7 @@ pub async fn run(manager: &Manager, snapshot: &Workspace) -> anyhow::Result<(Vec
                 item_type: local.item_type.to_string(),
                 hash: local.hash.clone(),
                 revision: item.revision,
+                restricted: to.restricted,
             },
         );
         report.pushed += 1;
@@ -530,6 +642,11 @@ pub async fn run(manager: &Manager, snapshot: &Workspace) -> anyhow::Result<(Vec
         match manifest::delete_item(&client, vault, state.integrity.entry(s.vault_id).or_default(), id, false).await {
             Ok(()) => report.deleted_remotely += 1,
             Err(e) if e.code() == Some("not_found") => {}
+            Err(e) if refused(&e) => {
+                // Comme sans le droit d'écrire du tout : l'entité reviendra.
+                state.vault_revisions.remove(&s.vault_id);
+                report.warnings.push(format!("suppression non permise dans « {} » : l'entité reviendra", vault.name));
+            }
             Err(e) => return Err(super::account::user_error(e)),
         }
         state.items.remove(&id);
@@ -543,10 +660,10 @@ pub async fn run(manager: &Manager, snapshot: &Workspace) -> anyhow::Result<(Vec
     Ok((changes, report))
 }
 
-async fn put(client: &Client, vault: &super::account::VaultInfo, integrity: &mut VaultIntegrity, local: &LocalEntity, base: Option<i64>) -> Result<Item, ClientError> {
-    let ct = gc::seal_item(&vault.key, &vault.id.to_string(), &local.id.to_string(), local.item_type, local.json.as_bytes())
+async fn put(client: &Client, vault: &super::account::VaultInfo, to: &Target, integrity: &mut VaultIntegrity, local: &LocalEntity) -> Result<Item, ClientError> {
+    let ct = gc::seal_item(&to.key, &vault.id.to_string(), &local.id.to_string(), local.item_type, local.json.as_bytes())
         .map_err(|e| ClientError::Decode(e.to_string()))?;
-    manifest::put_item(client, vault, integrity, local.id, local.item_type, ct, base).await
+    manifest::put_item(client, vault, integrity, local.id, local.item_type, ct, to.base).await
 }
 
 /// Joue les changements sur le workspace vivant.
@@ -615,6 +732,15 @@ pub async fn rotate_vault_key(manager: &Manager, vault_id: VaultId) -> anyhow::R
     let new_key = gc::SymmetricKey::random();
     let mut items = Vec::with_capacity(page.items.len());
     for it in &page.items {
+        // Un élément à lecture restreinte n'est pas sous la clé du vault :
+        // il ne bouge pas, ses lecteurs gardent sa clé propre.
+        if it.restricted {
+            items.push(proto::RotatedItem {
+                id: it.id,
+                ciphertext: it.ciphertext.clone(),
+            });
+            continue;
+        }
         let plain = gc::open_item(&vault.key, &vault_id.to_string(), &it.id.to_string(), &it.item_type, &it.ciphertext)
             .map_err(|e| anyhow::anyhow!("item {} illisible avec la clé actuelle : {e}", it.id))?;
         items.push(proto::RotatedItem {
@@ -658,6 +784,28 @@ pub async fn rotate_vault_key(manager: &Manager, vault_id: VaultId) -> anyhow::R
         .manifest
         .as_ref()
         .map(|m| gc::Manifest::of(m.revision + 1, items.iter().map(|i| (i.id.to_string(), i.ciphertext.as_slice())).collect::<Vec<_>>().iter().map(|(id, ct)| (id.as_str(), *ct))));
+    // Les noms des groupes du vault suivent la clé ; un nom qui ne s'ouvre
+    // pas repart vide, à renommer (comme depuis l'interface web). Un
+    // serveur d'avant les groupes n'en a pas.
+    let groups = match client.vault_groups(vault_id).await {
+        Ok(groups) => {
+            let mut out = Vec::with_capacity(groups.len());
+            for g in groups {
+                let name = g
+                    .name_enc
+                    .as_deref()
+                    .and_then(|blob| gc::open_item(&vault.key, &vault_id.to_string(), &g.id.to_string(), gc::GROUP_NAME_TYPE, blob).ok())
+                    .unwrap_or_default();
+                out.push(proto::RotatedGroupName {
+                    id: g.id,
+                    name_enc: gc::seal_item(&new_key, &vault_id.to_string(), &g.id.to_string(), gc::GROUP_NAME_TYPE, &name)?,
+                });
+            }
+            Some(out)
+        }
+        Err(e) if e.code() == Some("not_found") => None,
+        Err(e) => return Err(super::account::user_error(e)),
+    };
     let req = proto::RotateVaultKeyRequest {
         name_enc: gc::seal_vault_name(&new_key, &vault_id.to_string(), &vault_now.name)?,
         manifest: rotated_manifest.as_ref().map(|m| gc::seal_manifest(&new_key, &vault_id.to_string(), m)).transpose()?,
@@ -669,6 +817,7 @@ pub async fn rotate_vault_key(manager: &Manager, vault_id: VaultId) -> anyhow::R
         // renouveler », et la page Accès d'urgence de l'interface web du
         // propriétaire les refait sous la nouvelle clé.
         emergency: None,
+        groups,
         base_revision: vault_now.revision,
     };
     let updated = client.rotate_vault_key(vault_id, &req).await.map_err(super::account::user_error)?;

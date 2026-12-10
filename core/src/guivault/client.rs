@@ -374,6 +374,12 @@ impl Client {
         self.authed(Method::GET, &path, Self::NO_BODY).await
     }
 
+    /// Un item vivant, avec l'enveloppe de sa clé s'il est à lecture
+    /// restreinte et qu'on en est lecteur.
+    pub async fn item(&self, vault: Uuid, item: Uuid) -> ClientResult<Item> {
+        self.authed(Method::GET, &format!("/vaults/{vault}/items/{item}"), Self::NO_BODY).await
+    }
+
     pub async fn put_item(&self, vault: Uuid, item: Uuid, req: &PutItemRequest) -> ClientResult<Item> {
         self.authed(Method::PUT, &format!("/vaults/{vault}/items/{item}"), Some(req)).await
     }
@@ -409,5 +415,11 @@ impl Client {
     /// corbeille) : ce qu'une rotation de clé doit re-chiffrer.
     pub async fn vault_versions(&self, vault: Uuid) -> ClientResult<Vec<ItemVersion>> {
         self.authed(Method::GET, &format!("/vaults/{vault}/versions"), Self::NO_BODY).await
+    }
+
+    /// Les groupes d'un vault partagé (`docs/DROITS.md` de GuiVault) : leurs
+    /// noms suivent la clé du vault à chaque rotation.
+    pub async fn vault_groups(&self, vault: Uuid) -> ClientResult<Vec<VaultGroup>> {
+        self.authed(Method::GET, &format!("/vaults/{vault}/groups"), Self::NO_BODY).await
     }
 }

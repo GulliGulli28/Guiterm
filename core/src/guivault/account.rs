@@ -36,6 +36,10 @@ pub struct ItemState {
     /// si le JSON courant a une autre empreinte, l'entité a changé localement.
     pub hash: String,
     pub revision: i64,
+    /// À lecture restreinte (`guivault::restricted`) : à re-sceller sous sa
+    /// clé propre, demandée au serveur au moment d'écrire.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restricted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

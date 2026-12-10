@@ -191,6 +191,9 @@ pub fn from_local(id: Uuid, session: &AwsSsoSession, profiles: &[AwsProfile], pr
             favorite: None,
             notes: None,
             fields: None,
+            reprompt: None,
+            attachments: None,
+            icon: None,
             extra: BTreeMap::new(),
         },
         auth_type: AwsAuthType::Sso,
@@ -245,7 +248,7 @@ pub async fn save_session(manager: &Manager, name: &str) -> anyhow::Result<Saved
     let profiles = aws_inventory::parse_config(&aws_sso::read_config());
 
     let client = manager.client()?;
-    let _account = manager.account()?;
+    let account = manager.account()?;
     let remote = client.sync().await.map_err(super::account::user_error)?;
     manager.update_session(|s| s.absorb_vaults(&remote.vaults))?;
     let vaults = manager.vault_infos();
@@ -253,15 +256,18 @@ pub async fn save_session(manager: &Manager, name: &str) -> anyhow::Result<Saved
     // Le même accès, s'il est déjà quelque part où l'on peut écrire. Les
     // pages lues sont gardées : celle du vault où l'on écrit sert à vérifier
     // son manifeste avant d'écrire.
-    let mut found: Option<(super::account::VaultInfo, proto::Item, AwsAccess)> = None;
+    let mut found: Option<(super::account::VaultInfo, proto::Item, gc::SymmetricKey, AwsAccess)> = None;
     let mut pages: std::collections::HashMap<Uuid, proto::ItemsPage> = std::collections::HashMap::new();
     for v in vaults.iter().filter(|v| v.role != Role::Reader) {
         let page = client.items(v.id, None).await.map_err(super::account::user_error)?;
         for item in page.items.iter().filter(|i| !i.deleted && i.item_type == TYPE_AWS).cloned() {
-            let Ok(plain) = gc::open_item(&v.key, &v.id.to_string(), &item.id.to_string(), &item.item_type, &item.ciphertext) else { continue };
+            // Un accès à lecture restreinte : sous sa clé propre, à la
+            // lecture comme à l'écriture ; celui d'autres lecteurs, passé.
+            let Some(key) = super::restricted::key_of(&account, v, &item) else { continue };
+            let Ok(plain) = gc::open_item(&key, &v.id.to_string(), &item.id.to_string(), &item.item_type, &item.ciphertext) else { continue };
             let Ok(SecretItem::Aws { aws }) = SecretItem::from_json(&plain) else { continue };
             if aws.auth_type == AwsAuthType::Sso && aws.sso_start_url.trim() == session.start_url.trim() && aws.sso_session_name == session.name {
-                found = Some((v.clone(), item, aws));
+                found = Some((v.clone(), item, key, aws));
                 break;
             }
         }
@@ -271,20 +277,20 @@ pub async fn save_session(manager: &Manager, name: &str) -> anyhow::Result<Saved
         }
     }
 
-    let (vault, id, base, previous) = match found {
-        Some((v, item, aws)) => (v, item.id, Some(item.revision), Some(aws)),
+    let (vault, key, id, base, previous) = match found {
+        Some((v, item, key, aws)) => (v, key, item.id, Some(item.revision), Some(aws)),
         None => {
             let personal = vaults
                 .iter()
                 .find(|v| v.kind == VaultKind::Personal)
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("ce compte n'a pas de vault personnel"))?;
-            (personal, Uuid::new_v4(), None, None)
+            (personal.clone(), personal.key, Uuid::new_v4(), None, None)
         }
     };
     let access = from_local(id, &session, &profiles, previous);
     let json = SecretItem::Aws { aws: access.clone() }.to_json()?;
-    let ciphertext = gc::seal_item(&vault.key, &vault.id.to_string(), &id.to_string(), TYPE_AWS, json.as_bytes())
+    let ciphertext = gc::seal_item(&key, &vault.id.to_string(), &id.to_string(), TYPE_AWS, json.as_bytes())
         .map_err(|e| anyhow::anyhow!("chiffrement : {e}"))?;
     // Le vault doit correspondre à son manifeste (comme à la synchro), et
     // l'écriture le réécrit.
