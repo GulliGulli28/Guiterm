@@ -10,7 +10,8 @@ use crate::known_hosts::{self, Verdict};
 use crate::model::{AuthMethod, Host, HostId, Workspace};
 use crate::vault::{self, SecretKind};
 use russh::client::{self, AuthResult};
-use russh::keys::ssh_key::{HashAlg, PublicKey};
+use russh::keys::PublicKeyOrCertificate;
+use russh::keys::ssh_key::HashAlg;
 use russh::keys::{PrivateKeyWithHashAlg, decode_secret_key, load_secret_key};
 use russh::{Channel, ChannelMsg, Disconnect};
 use serde::Serialize;
@@ -85,8 +86,14 @@ impl client::Handler for AppHandler {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &PublicKey,
+        server_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        // Un certificat d'hôte n'est jamais demandé (`Preferred::host_key_certificates`
+        // est vide) : rien ici ne saurait vérifier l'autorité qui l'a signé, donc
+        // un serveur qui en présenterait un quand même est refusé.
+        let PublicKeyOrCertificate::PublicKey { key: server_public_key, .. } = server_key else {
+            return Ok(false);
+        };
         let identity = self.identity.clone();
         let label = self.label.clone();
         let key = server_public_key.clone();
@@ -136,8 +143,10 @@ impl client::Handler for AppHandler {
         connected_port: u32,
         _originator_address: &str,
         _originator_port: u32,
+        reply: client::ChannelOpenHandle,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
+        // Sans `accept`, lâcher `reply` refuse le canal.
         let dest = self
             .remote_forward_routes
             .lock_recover()
@@ -146,6 +155,7 @@ impl client::Handler for AppHandler {
         let Some((dest_address, dest_port)) = dest else {
             return Ok(());
         };
+        reply.accept().await;
         tokio::spawn(async move {
             let Ok(local) =
                 tokio::net::TcpStream::connect((dest_address.as_str(), dest_port as u16)).await
@@ -167,11 +177,13 @@ impl client::Handler for AppHandler {
     async fn server_channel_open_agent_forward(
         &mut self,
         channel: Channel<client::Msg>,
+        reply: client::ChannelOpenHandle,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         let Ok(sock_path) = std::env::var("SSH_AUTH_SOCK") else {
             return Ok(());
         };
+        reply.accept().await;
         tokio::spawn(async move {
             let Ok(mut agent) = tokio::net::UnixStream::connect(&sock_path).await else {
                 return;
