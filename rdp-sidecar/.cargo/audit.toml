@@ -1,0 +1,15 @@
+# Les avis acceptés pour rdp-sidecar, qui a son propre Cargo.lock : même règle
+# que ../../.cargo/audit.toml — chacun avec sa raison.
+[advisories]
+ignore = [
+    # rsa 0.10.0-rc.17, fixée par picky (ironrdp) — « Marvin », une mesure du
+    # temps de *déchiffrement*. Le sidecar est un client : il ne déchiffre rien
+    # avec une clé RSA privée pour qui le lui demanderait.
+    # https://rustsec.org/advisories/RUSTSEC-2023-0071
+    "RUSTSEC-2023-0071",
+
+    # curve25519-dalek 5.0.0-pre.6, fixée par picky (ironrdp) — le module
+    # AVX-512 IFMA, compilé seulement par un rustc nightly : tout ici est
+    # construit en stable. https://rustsec.org/advisories/RUSTSEC-2026-0620
+    "RUSTSEC-2026-0620",
+]

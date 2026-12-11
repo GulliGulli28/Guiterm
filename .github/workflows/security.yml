@@ -36,6 +36,12 @@ jobs:
       - name: cargo audit
         run: cargo audit
 
+      # Son propre espace de travail, donc son propre Cargo.lock : l'étape
+      # ci-dessus ne le lit pas. Il part pourtant dans chaque installeur.
+      - name: cargo audit (rdp-sidecar)
+        working-directory: rdp-sidecar
+        run: cargo audit
+
   npm-audit:
     runs-on: ubuntu-latest
     steps:
