@@ -37,6 +37,60 @@ CHANGELOG.
   « aucun », l'item n'est pas fini. Et le garde-fou ajouté doit être cassé une
   fois pour vérifier qu'il échoue vraiment.
 
+## À régler — relevé le 2026-12-11
+
+Noté en corrigeant la 4.3.0, avant de laisser Guiterm de côté pour GuiVault.
+
+### À publier (4.3.1)
+
+Corrigé après la 4.3.0, dans le CHANGELOG sous « Unreleased » : `sqlx` 0.9
+(faille SQLite RUSTSEC-2026-0459), MySQL inutilisable dès qu'un schéma est
+choisi, `TIMESTAMP` et `TIME` mal lus.
+
+- [ ] **Essayer la 4.3.0 sous Windows** : SSH, RDP, synchro GuiVault. Elle est
+  publiée sans que l'application y ait été lancée (la CI la construit et la
+  teste seulement), et elle contient la refonte, tranches 0 à 5.
+- [ ] Publier la 4.3.1.
+
+### Bugs
+
+- [ ] **Export SQL : les colonnes binaires ne se réimportent pas** (MySQL et
+  SQLite). `decode_*_value` les rend en `"\\x00ff"`, que `sql_literal` écrit
+  comme un texte ordinaire : juste pour PostgreSQL, faux ailleurs (il faut
+  `X'00ff'`). Le décodage perd le type : un texte qui commence par `\x` est
+  indiscernable d'un binaire, donc la distinction est à faire avant le JSON.
+- [ ] **E2E « Zones au clavier », F6** : un échec le 2026-12-10, passé à la
+  relance, non reproduit en 120 essais. Le test renvoie maintenant une touche
+  que la page n'a pas reçue, et dit ce qui s'est passé sinon ; s'il échoue
+  encore, lire sa trace avant de relancer.
+
+### Sécurité et dépendances
+
+- [ ] `curve25519-dalek` 4.1.3 (RUSTSEC-2026-0620, sans effet ici : nightly
+  seulement). Le correctif est en 5.x, à prendre **avec GuiVault**, dont les
+  versions crypto doivent rester alignées.
+- [ ] `rdp-sidecar` : `rsa` et `curve25519-dalek` en préversions fixées par
+  `ironrdp`, à revoir à sa prochaine version.
+- [ ] `.cargo/audit.toml` : l'exception RUSTSEC-2023-0071 (`rsa`) ne sert plus
+  depuis `rsa` 0.10.0, à retirer.
+- [ ] `russh` 0.66 : change les algorithmes proposés par défaut, donc à
+  essayer contre de vieux serveurs.
+- [ ] Les 14 pull requests de Dependabot ouvertes, dont `vite` 8,
+  `typescript` 7 et `vitest` 4.
+
+### Tests qui manquent
+
+- [ ] **Aucun test ne parle à un vrai MySQL ou PostgreSQL** : c'est ainsi que
+  MySQL a pu être cassé sans que rien ne le dise. Deux services dans la CI, et
+  un tour des types (décodage, export, réimport).
+
+### GuiVault
+
+- [ ] Runbooks et snippets qui référencent des secrets, résolus au moment de
+  l'exécution (`docs/ROADMAP.md` de GuiVault).
+- [ ] Mode voyage : vérifier que Guiterm efface un vault qui disparaît de
+  `/sync`.
+
 ## À faire — Refonte de l'interface (dix tranches, maquettes validées le 2026-10-27)
 
 Le plan détaillé, les décisions de design et les constats d'audit à corriger
