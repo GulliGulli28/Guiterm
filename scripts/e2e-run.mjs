@@ -1327,6 +1327,40 @@ async function runTabShortcutScenario(browser) {
 }
 
 /**
+ * Envoie une touche et vérifie que **la page l'a reçue**, telle quelle (sans
+ * modificateur resté enfoncé) ; sinon, la renvoie.
+ *
+ * Le pilote de WebKit en perd parfois une (voir la saisie caractère par
+ * caractère de `runScenarios`), et ce scénario a échoué le 2026-12-10 sur un
+ * F6 resté sans effet, sans se reproduire en 120 essais. Seule la touche
+ * jamais arrivée est renvoyée : arrivée et restée sans effet, c'est un défaut
+ * de l'app, et le test doit le dire. `window.__e2eKeys` garde touches et
+ * changements de focus, pour le message d'échec.
+ */
+async function pressReceived(browser, key) {
+  await browser.execute(() => {
+    if (!window.__e2eKeys) {
+      const at = (el) => el?.closest?.("[data-focus-zone]")?.getAttribute("data-focus-zone") ?? "hors zone";
+      const note = (text) => { window.__e2eKeys.push(text); if (window.__e2eKeys.length > 20) window.__e2eKeys.shift(); };
+      window.addEventListener("keydown", (e) => note(`touche ${["ctrlKey", "altKey", "shiftKey", "metaKey"].filter((m) => e[m]).map((m) => `${m}+`).join("")}${e.key} dans ${at(e.target)}`), true);
+      document.addEventListener("focusin", (e) => note(`focus ${at(e.target)}`), true);
+    }
+    window.__e2eKeys = [];
+  });
+  for (let attempt = 1; ; attempt++) {
+    await browser.keys(key);
+    const received = await browser.waitUntil(
+      () => browser.execute((k) => window.__e2eKeys.some((l) => l.startsWith(`touche ${k} `)), key),
+      { timeout: 1_500, interval: 100 },
+    ).catch(() => false);
+    if (received) return;
+    const trace = await browser.execute(() => window.__e2eKeys.join(" | "));
+    if (attempt === 3) throw new Error(`la touche ${key} n est jamais arrivée à la page en 3 envois — ${trace || "rien reçu"}`);
+    console.log(`Touche ${key} perdue par le pilote (envoi ${attempt}), renvoyée — ${trace || "rien reçu"}.`);
+  }
+}
+
+/**
  * La navigation au clavier entre zones, à travers la vraie webview : Alt+2
  * (depuis xterm) ouvre le deuxième panneau visible et lui donne le focus,
  * F6 fait le tour, Ctrl+Maj+Espace revient dans xterm, Ctrl+, ouvre et
@@ -1348,8 +1382,13 @@ async function runKeyboardZonesScenario(browser) {
   await browser.keys(["Alt", "2"]);
   await browser.waitUntil(inTerminal, { timeout: 5_000, timeoutMsg: "le second Alt+2 n a pas rendu le focus au terminal" });
 
-  await browser.keys("F6");
-  await browser.waitUntil(async () => (await zone()) === "sidebar-nav", { timeout: 5_000, timeoutMsg: "F6 depuis xterm n a pas mené à la bande de boutons" });
+  await pressReceived(browser, "F6");
+  try {
+    await browser.waitUntil(async () => (await zone()) === "sidebar-nav", { timeout: 5_000 });
+  } catch {
+    const trace = await browser.execute(() => window.__e2eKeys.join(" | "));
+    throw new Error(`F6 depuis xterm, bien reçue par la page, n a pas mené à la bande de boutons (zone : ${await zone()}) — ${trace}`);
+  }
   await browser.keys(["Control", "Shift", " "]);
   await browser.waitUntil(inTerminal, { timeout: 5_000, timeoutMsg: "Ctrl+Maj+Espace n a pas rendu le focus au terminal" });
 
