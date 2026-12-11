@@ -9,6 +9,21 @@ This changelog starts 2026-07-21 — for earlier versions, see
 
 ## [Unreleased]
 
+### Fixed
+
+- **Bases MySQL** : une requête échouait dès qu'un schéma était choisi
+  (« This command is not supported in the prepared statement protocol »),
+  l'export aussi ; et face à MySQL 8.4, la liste des tables restait vide.
+- **Bases MySQL** : une colonne `TIMESTAMP` s'affichait vide, et une durée
+  `TIME` négative sans son signe ou, au-delà de 24 heures, vide. Les
+  `TIMESTAMP` sont montrées en UTC.
+
+### Security
+
+- **Bases SQLite** : ouvrir une base piégée accompagnée de son fichier
+  `-wal` pouvait afficher des fragments de la mémoire de Guiterm
+  (RUSTSEC-2026-0459, `sqlx` 0.9).
+
 ## [4.3.0] - 2026-12-10
 
 ### Added

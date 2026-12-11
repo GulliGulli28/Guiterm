@@ -85,12 +85,13 @@ use crate::ssh_pool::{self, SshLease};
 use crate::vault::{self, SecretKind};
 use futures_util::TryStreamExt;
 use serde::Serialize;
+use sqlx::mysql::types::MySqlTime;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use sqlx::types::chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use sqlx::types::{Decimal, Uuid};
-use sqlx::{Column, Row};
+use sqlx::{AssertSqlSafe, Column, Row};
 use std::sync::atomic::AtomicBool;
 
 /// The live pool behind a [`SqlSession`] — see this module's doc comment for
@@ -726,7 +727,7 @@ pub async fn list_columns(pool: &SqlPool, schema: &str, table: &str) -> anyhow::
         // trusted-input reasoning applied to `schema` there). `notnull` is
         // 1 when the column is `NOT NULL`, the inverse of `nullable`.
         SqlPool::Sqlite(pool) => {
-            sqlx::query(&format!("PRAGMA table_info({})", quote_sqlite_identifier(table)))
+            sqlx::query(AssertSqlSafe(format!("PRAGMA table_info({})", quote_sqlite_identifier(table))))
                 .fetch_all(pool)
                 .await?
                 .iter()
@@ -784,9 +785,9 @@ pub async fn execute_query(pool: &SqlPool, schema: Option<&str>, sql: &str) -> a
         SqlPool::Postgres(pool) => {
             let mut conn = pool.acquire().await?;
             if let Some(schema) = schema {
-                sqlx::query(&format!("SET search_path TO {}", quote_pg_identifier(schema))).execute(&mut *conn).await?;
+                sqlx::query(AssertSqlSafe(format!("SET search_path TO {}", quote_pg_identifier(schema)))).execute(&mut *conn).await?;
             }
-            let mut stream = sqlx::query(sql).fetch(&mut *conn);
+            let mut stream = sqlx::query(AssertSqlSafe(sql)).fetch(&mut *conn);
             let mut columns: Vec<String> = Vec::new();
             let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
             let mut truncated = false;
@@ -805,9 +806,9 @@ pub async fn execute_query(pool: &SqlPool, schema: Option<&str>, sql: &str) -> a
         SqlPool::Mysql(pool) => {
             let mut conn = pool.acquire().await?;
             if let Some(schema) = schema {
-                sqlx::query(&format!("USE {}", quote_mysql_identifier(schema))).execute(&mut *conn).await?;
+                use_mysql_schema(&mut conn, schema).await?;
             }
-            let mut stream = sqlx::query(sql).fetch(&mut *conn);
+            let mut stream = sqlx::query(AssertSqlSafe(sql)).fetch(&mut *conn);
             let mut columns: Vec<String> = Vec::new();
             let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
             let mut truncated = false;
@@ -829,7 +830,7 @@ pub async fn execute_query(pool: &SqlPool, schema: Option<&str>, sql: &str) -> a
         // anything real.
         SqlPool::Sqlite(pool) => {
             let mut conn = pool.acquire().await?;
-            let mut stream = sqlx::query(sql).fetch(&mut *conn);
+            let mut stream = sqlx::query(AssertSqlSafe(sql)).fetch(&mut *conn);
             let mut columns: Vec<String> = Vec::new();
             let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
             let mut truncated = false;
@@ -846,6 +847,12 @@ pub async fn execute_query(pool: &SqlPool, schema: Option<&str>, sql: &str) -> a
             Ok(QueryResult { columns, rows, truncated })
         }
     }
+}
+
+/// `USE schema` — sent as plain text: MySQL refuses `USE` as a prepared
+/// statement (error 1295), which is what `sqlx::query` always sends.
+async fn use_mysql_schema(conn: &mut sqlx::MySqlConnection, schema: &str) -> sqlx::Result<()> {
+    sqlx::raw_sql(AssertSqlSafe(format!("USE {}", quote_mysql_identifier(schema)))).execute(conn).await.map(|_| ())
 }
 
 /// Quotes `name` as a PostgreSQL identifier (double quotes, doubling any
@@ -925,7 +932,7 @@ fn sql_literal(engine: SqlEngine, value: &serde_json::Value) -> String {
 async fn table_ddl(pool: &SqlPool, schema: &str, table: &str) -> anyhow::Result<String> {
     match pool {
         SqlPool::Mysql(pool) => {
-            let row = sqlx::query(&format!("SHOW CREATE TABLE {}.{}", quote_mysql_identifier(schema), quote_mysql_identifier(table)))
+            let row = sqlx::query(AssertSqlSafe(format!("SHOW CREATE TABLE {}.{}", quote_mysql_identifier(schema), quote_mysql_identifier(table))))
                 .fetch_one(pool)
                 .await?;
             Ok(row.try_get::<String, _>(1)?)
@@ -1041,6 +1048,11 @@ pub async fn dump_tables(pool: &SqlPool, schema: &str, tables: &[String], writer
         SqlPool::Mysql(_) => SqlEngine::Mysql,
         SqlPool::Sqlite(_) => SqlEngine::Sqlite,
     };
+    // `TIMESTAMP` values are written in UTC (see `decode_mysql_value`): without
+    // this, importing from another time zone would shift them.
+    if engine == SqlEngine::Mysql {
+        writer.write_all(b"SET time_zone = '+00:00';\n\n").await?;
+    }
     for table in tables {
         let ddl = table_ddl(pool, schema, table).await?;
         writer.write_all(format!("-- Table: {table}\n").as_bytes()).await?;
@@ -1064,9 +1076,9 @@ async fn dump_table_rows(pool: &SqlPool, engine: SqlEngine, schema: &str, table:
     match pool {
         SqlPool::Postgres(pg) => {
             let mut conn = pg.acquire().await?;
-            sqlx::query(&format!("SET search_path TO {}", quote_pg_identifier(schema))).execute(&mut *conn).await?;
+            sqlx::query(AssertSqlSafe(format!("SET search_path TO {}", quote_pg_identifier(schema)))).execute(&mut *conn).await?;
             let select_sql = format!("SELECT * FROM {}", quote_pg_identifier(table));
-            let mut stream = sqlx::query(&select_sql).fetch(&mut *conn);
+            let mut stream = sqlx::query(AssertSqlSafe(select_sql)).fetch(&mut *conn);
             let mut columns: Vec<String> = Vec::new();
             let mut batch: Vec<Vec<serde_json::Value>> = Vec::new();
             while let Some(row) = stream.try_next().await? {
@@ -1083,9 +1095,9 @@ async fn dump_table_rows(pool: &SqlPool, engine: SqlEngine, schema: &str, table:
         }
         SqlPool::Mysql(my) => {
             let mut conn = my.acquire().await?;
-            sqlx::query(&format!("USE {}", quote_mysql_identifier(schema))).execute(&mut *conn).await?;
+            use_mysql_schema(&mut conn, schema).await?;
             let select_sql = format!("SELECT * FROM {}", quote_mysql_identifier(table));
-            let mut stream = sqlx::query(&select_sql).fetch(&mut *conn);
+            let mut stream = sqlx::query(AssertSqlSafe(select_sql)).fetch(&mut *conn);
             let mut columns: Vec<String> = Vec::new();
             let mut batch: Vec<Vec<serde_json::Value>> = Vec::new();
             while let Some(row) = stream.try_next().await? {
@@ -1103,7 +1115,7 @@ async fn dump_table_rows(pool: &SqlPool, engine: SqlEngine, schema: &str, table:
         SqlPool::Sqlite(lite) => {
             let mut conn = lite.acquire().await?;
             let select_sql = format!("SELECT * FROM {}", quote_sqlite_identifier(table));
-            let mut stream = sqlx::query(&select_sql).fetch(&mut *conn);
+            let mut stream = sqlx::query(AssertSqlSafe(select_sql)).fetch(&mut *conn);
             let mut columns: Vec<String> = Vec::new();
             let mut batch: Vec<Vec<serde_json::Value>> = Vec::new();
             while let Some(row) = stream.try_next().await? {
@@ -1160,7 +1172,7 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
 /// types in order and keeping the first that both type-checks *and*
 /// decodes — safe because `sqlx`'s `Type::compatible` for PostgreSQL is
 /// checked against the column's exact OID (verified in
-/// `sqlx-postgres-0.8.6/src/types/{bool,str,bytes}.rs`: e.g. `bool` only
+/// `sqlx-postgres-0.9.1/src/types/{bool,str,bytes}.rs`: e.g. `bool` only
 /// matches the real `BOOL` oid, `Vec<u8>`/`String` only match `BYTEA`/
 /// text-family oids respectively, never both), so no two candidates here
 /// can both claim the same real column. A cell that still fails every
@@ -1228,12 +1240,12 @@ fn decode_pg_value(row: &sqlx::postgres::PgRow, i: usize) -> serde_json::Value {
 
 /// Decodes one MySQL cell — same cascading-candidate approach as
 /// [`decode_pg_value`], but the candidate order matters *more* here:
-/// MySQL's `Type::compatible` (verified in `sqlx-mysql-0.8.6/src/types/
+/// MySQL's `Type::compatible` (verified in `sqlx-mysql-0.9.1/src/types/
 /// {bytes,str,json,bool}.rs`) is based on the wire type *family*, not an
 /// exact match, and several checks overlap on purpose:
 /// - `Vec<u8>`'s check accepts any text-or-blob-family column regardless of
-///   the binary flag, while `String`'s check additionally requires the
-///   binary flag to be *absent*. Trying `Vec<u8>` first would render every
+///   collation, while `String`'s check additionally requires it not to be
+///   `binary`. Trying `Vec<u8>` first would render every
 ///   ordinary text column as hex. `String` is tried first here so it claims
 ///   all non-binary text columns before `Vec<u8>` ever sees them; only real
 ///   binary blobs (which fail the `String` attempt) reach `Vec<u8>`.
@@ -1270,7 +1282,14 @@ fn decode_mysql_value(row: &sqlx::mysql::MySqlRow, i: usize) -> serde_json::Valu
     if let Ok(Some(v)) = row.try_get::<Option<NaiveDate>, _>(i) {
         return serde_json::Value::String(v.to_string());
     }
-    if let Ok(Some(v)) = row.try_get::<Option<NaiveTime>, _>(i) {
+    // `TIMESTAMP` is its own wire type (`DATETIME` is the one above), in UTC:
+    // sqlx sets the session's time zone to it.
+    if let Ok(Some(v)) = row.try_get::<Option<DateTime<Utc>>, _>(i) {
+        return serde_json::Value::String(v.naive_utc().to_string());
+    }
+    // Not `NaiveTime`: a MySQL `TIME` is a duration, from -838:59:59 to
+    // 838:59:59 — `NaiveTime` drops the sign and rejects anything past a day.
+    if let Ok(Some(v)) = row.try_get::<Option<MySqlTime>, _>(i) {
         return serde_json::Value::String(v.to_string());
     }
     if let Ok(Some(v)) = row.try_get::<Option<String>, _>(i) {

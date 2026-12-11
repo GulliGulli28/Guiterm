@@ -103,14 +103,14 @@ k8s-openapi = { version = "0.24", features = ["latest"] }
 # the moment one appears (verified against a real Postgres server, not just
 # reasoned about). `rust_decimal`/`json` add decode support for NUMERIC (as
 # an exact string — `f64` would silently round monetary amounts) and JSON(B).
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "mysql", "sqlite", "chrono", "uuid", "json", "rust_decimal"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "mysql", "mysql-rsa", "sqlite-bundled", "sqlite-unlock-notify", "chrono", "uuid", "json", "rust_decimal"] }
 # Forces `sqlx-sqlite`'s own `libsqlite3-sys` dependency to statically
 # compile SQLite from vendored C source (Cargo feature unification applies
 # `bundled` workspace-wide the moment *any* crate enables it) rather than
 # linking a system libsqlite3 via pkg-config — the latter isn't present on a
 # fresh Windows build machine (see CLAUDE.md's native-Windows build section)
 # and would otherwise fail `cargo build` there with no local workaround.
-libsqlite3-sys = { version = "0.30", features = ["bundled"] }
+libsqlite3-sys = { version = "0.39", features = ["bundled"] }
 # Already resolved transitively (reqwest/sqlx) — declared directly since
 # `sql::build_url` uses its setters (percent-encoding credentials safely,
 # see that function's doc comment) rather than just consuming it.
